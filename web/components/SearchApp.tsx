@@ -21,59 +21,72 @@ export default function SearchApp() {
   const router = useRouter();
   const pathname = usePathname();
   const params = useSearchParams();
-  const urlQuery = params.get("q") ?? "";
   const mode: Mode = params.get("mode") === "ask" ? "ask" : "search";
+  // Each tab keeps its own text in the URL, so switching tabs (or reloading) keeps both.
+  const searchQuery = params.get("q") ?? "";
+  const askQuestion = params.get("ask") ?? "";
 
   const urlFor = useCallback(
-    (q: string, m: Mode) => {
+    (next: { mode: Mode; q: string; ask: string }) => {
       const query = new URLSearchParams();
-      if (m === "ask") query.set("mode", "ask");
-      if (q) query.set("q", q);
+      if (next.mode === "ask") query.set("mode", "ask");
+      if (next.q) query.set("q", next.q);
+      if (next.ask) query.set("ask", next.ask);
       const qs = query.toString();
       return qs ? `${pathname}?${qs}` : pathname;
     },
     [pathname],
   );
 
-  const [input, setInput] = useState(urlQuery);
+  const [searchInput, setSearchInput] = useState(searchQuery);
+  const [askInput, setAskInput] = useState(askQuestion);
   const [state, setState] = useState<State>({ kind: "idle" });
   const [stats, setStats] = useState<Stats | null>(null);
-  const [selected, setSelected] = useState<SearchResult | null>(null);
+  const [selected, setSelected] = useState<Record<Mode, SearchResult | null>>({
+    search: null,
+    ask: null,
+  });
   const lastResponse = useRef<SearchResponse | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const select = useCallback(
+    (result: SearchResult | null) => setSelected((current) => ({ ...current, [mode]: result })),
+    [mode],
+  );
 
   useEffect(() => {
     api.stats().then(setStats).catch(() => setStats(null));
   }, []);
 
-  // In search mode, keep the URL in sync with the input (debounced) so results update as you
-  // type and searches can be shared. Ask mode waits for Enter: each question runs a model.
   useEffect(() => {
-    if (mode !== "search") return;
-    const trimmed = input.trim();
-    if (trimmed === urlQuery) return;
+    inputRef.current?.focus({ preventScroll: true });
+  }, [mode]);
+
+  // Find passages: results update as you type (debounced). Ask waits for Enter, because
+  // each question runs the language model.
+  useEffect(() => {
+    const trimmed = searchInput.trim();
+    if (trimmed === searchQuery) return;
     const timer = setTimeout(() => {
-      router.replace(urlFor(trimmed, "search"), { scroll: false });
+      router.replace(urlFor({ mode, q: trimmed, ask: askQuestion }), { scroll: false });
     }, DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [input, urlQuery, mode, router, urlFor]);
+  }, [searchInput, searchQuery, askQuestion, mode, router, urlFor]);
 
-  // Run the search whenever the query in the URL changes.
+  // Run the search when its own query changes. Switching tabs doesn't re-run it.
   useEffect(() => {
-    setSelected(null);
-    if (mode !== "search") return;
-    if (!urlQuery) {
+    setSelected((current) => ({ ...current, search: null }));
+    if (!searchQuery) {
       setState({ kind: "idle" });
-      setSelected(null);
       return;
     }
     const controller = new AbortController();
     setState({ kind: "loading", previous: lastResponse.current });
     api
-      .search(urlQuery, controller.signal)
+      .search(searchQuery, controller.signal)
       .then((response) => {
         lastResponse.current = response;
         setState({ kind: "done", response });
-        setSelected(null);
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
@@ -81,12 +94,19 @@ export default function SearchApp() {
         setState({ kind: "error", message });
       });
     return () => controller.abort();
-  }, [urlQuery, mode]);
+  }, [searchQuery]);
 
-  const closePreview = useCallback(() => setSelected(null), []);
+  const closePreview = useCallback(() => select(null), [select]);
+
+  const switchTo = (next: Mode) =>
+    router.replace(urlFor({ mode: next, q: searchInput.trim(), ask: askQuestion }), {
+      scroll: false,
+    });
 
   const response =
     state.kind === "done" ? state.response : state.kind === "loading" ? state.previous : null;
+  const input = mode === "ask" ? askInput : searchInput;
+  const shown = selected[mode];
 
   return (
     <>
@@ -95,22 +115,18 @@ export default function SearchApp() {
         role="search"
         onSubmit={(event) => {
           event.preventDefault();
-          router.replace(urlFor(input.trim(), mode), { scroll: false });
+          const next =
+            mode === "ask"
+              ? { mode, q: searchQuery, ask: askInput.trim() }
+              : { mode, q: searchInput.trim(), ask: askQuestion };
+          router.replace(urlFor(next), { scroll: false });
         }}
       >
         <div className="mode-switch" role="group" aria-label="Mode">
-          <button
-            type="button"
-            aria-pressed={mode === "search"}
-            onClick={() => router.replace(urlFor(input.trim(), "search"), { scroll: false })}
-          >
+          <button type="button" aria-pressed={mode === "search"} onClick={() => switchTo("search")}>
             Find passages
           </button>
-          <button
-            type="button"
-            aria-pressed={mode === "ask"}
-            onClick={() => router.replace(urlFor(input.trim(), "ask"), { scroll: false })}
-          >
+          <button type="button" aria-pressed={mode === "ask"} onClick={() => switchTo("ask")}>
             Ask a question
           </button>
         </div>
@@ -118,6 +134,7 @@ export default function SearchApp() {
           {mode === "ask" ? "Ask a question about your documents" : "Search your documents"}
         </label>
         <input
+          ref={inputRef}
           id="q"
           className="search-input"
           type="search"
@@ -126,67 +143,68 @@ export default function SearchApp() {
           enterKeyHint={mode === "ask" ? "send" : "search"}
           placeholder={mode === "ask" ? "When is the design review?" : "Where did I read about…"}
           value={input}
-          onChange={(event) => setInput(event.target.value)}
+          onChange={(event) =>
+            mode === "ask" ? setAskInput(event.target.value) : setSearchInput(event.target.value)
+          }
         />
         <p className="search-meta" aria-live="polite">
           {mode === "search" ? (
             <SearchMeta state={state} stats={stats} />
           ) : (
-            urlQuery !== input.trim() && input.trim() && <>Press Enter to ask</>
+            askQuestion !== askInput.trim() && askInput.trim() && <>Press Enter to ask</>
           )}
         </p>
       </form>
 
-      <div className={`workspace${selected ? " has-preview" : ""}`}>
-        {mode === "ask" && urlQuery && (
-          <AskPanel
-            question={urlQuery}
-            selectedChunk={selected?.chunk_id ?? null}
-            onOpenSource={setSelected}
-          />
-        )}
+      <div className={`workspace${shown ? " has-preview" : ""}`}>
+        {/* Both tabs stay mounted and are only hidden, so each keeps its results and answer. */}
+        <div hidden={mode !== "ask"}>
+          {askQuestion ? (
+            <AskPanel
+              question={askQuestion}
+              selectedChunk={selected.ask?.chunk_id ?? null}
+              onOpenSource={(source) => setSelected((current) => ({ ...current, ask: source }))}
+            />
+          ) : (
+            <p className="message">
+              Ask in your own words. The answer is written only from passages in your documents,
+              with numbered links to each source.
+            </p>
+          )}
+        </div>
 
-        {mode === "ask" && !urlQuery && (
-          <p className="message">
-            Ask in your own words. The answer is written only from passages in your documents, with
-            numbered links to each source.
-          </p>
-        )}
+        <section aria-label="Results" hidden={mode !== "search"}>
+          {state.kind === "error" && (
+            <p className="message" role="alert">
+              <strong>{state.message}</strong> Run <code>docker compose ps</code> to see which
+              services are up.
+            </p>
+          )}
 
-        {mode === "search" && (
-          <section aria-label="Results">
-            {state.kind === "error" && (
-              <p className="message" role="alert">
-                <strong>{state.message}</strong> Run <code>docker compose ps</code> to see which
-                services are up.
-              </p>
-            )}
+          {state.kind === "idle" && <IdleMessage stats={stats} />}
 
-            {state.kind === "idle" && <IdleMessage stats={stats} />}
+          {response && response.results.length === 0 && state.kind === "done" && (
+            <p className="message">
+              No passages match <strong>{response.query}</strong>. Try fewer words or describe the
+              topic differently.
+            </p>
+          )}
 
-            {response && response.results.length === 0 && state.kind === "done" && (
-              <p className="message">
-                No passages match <strong>{response.query}</strong>. Try fewer words or describe the
-                topic differently.
-              </p>
-            )}
+          {response && response.results.length > 0 && (
+            <ol className="results">
+              {response.results.map((result) => (
+                <ResultItem
+                  key={result.chunk_id}
+                  result={result}
+                  selected={selected.search?.chunk_id === result.chunk_id}
+                  onOpen={() => setSelected((current) => ({ ...current, search: result }))}
+                />
+              ))}
+            </ol>
+          )}
+        </section>
 
-            {response && response.results.length > 0 && (
-              <ol className="results">
-                {response.results.map((result) => (
-                  <ResultItem
-                    key={result.chunk_id}
-                    result={result}
-                    selected={selected?.chunk_id === result.chunk_id}
-                    onOpen={() => setSelected(result)}
-                  />
-                ))}
-              </ol>
-            )}
-          </section>
-        )}
-
-        {selected && <DocumentPreview hit={selected} onClose={closePreview} />}
+        {shown && <DocumentPreview key={mode} hit={shown} onClose={closePreview} />}
       </div>
     </>
   );
